@@ -1,0 +1,136 @@
+# Example Buildspec untuk GitHub Runner di CodeBuild
+# File ini adalah reference untuk implementasi buildspec
+
+version: 0.2
+
+env:
+  variables:
+    RUNNER_VERSION: "2.311.0"  # GitHub Runner version
+    RUNNER_ARCH: "x64"
+    RUNNER_PLATFORM: "linux"
+    GITHUB_API_URL: "https://api.github.com"
+  secrets-manager:
+    GITHUB_PAT: "github-runner/pat:token"  # Format: secret-name:json-key
+
+phases:
+  pre_build:
+    commands:
+      - echo "=== Pre-build Phase ==="
+      - echo "Installing dependencies..."
+      - apt-get update -y
+      - apt-get install -y curl jq unzip tar
+      - echo "Dependencies installed"
+      - |
+        echo "Environment variables:"
+        echo "GITHUB_OWNER: $GITHUB_OWNER"
+        echo "GITHUB_REPO: $GITHUB_REPO"
+        echo "RUNNER_LABELS: $RUNNER_LABELS"
+        echo "RUNNER_NAME: $RUNNER_NAME"
+      - |
+        # Validate required environment variables
+        if [ -z "$GITHUB_OWNER" ]; then
+          echo "Error: GITHUB_OWNER is required"
+          exit 1
+        fi
+      - |
+        # Set default values
+        if [ -z "$RUNNER_LABELS" ]; then
+          export RUNNER_LABELS="codebuild-runner"
+        fi
+        if [ -z "$RUNNER_NAME" ]; then
+          export RUNNER_NAME="codebuild-runner-$(date +%s)-$(hostname)"
+        fi
+
+  build:
+    commands:
+      - echo "=== Build Phase ==="
+      - echo "Downloading GitHub Runner..."
+      - |
+        RUNNER_URL="https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${RUNNER_PLATFORM}-${RUNNER_ARCH}-${RUNNER_VERSION}.tar.gz"
+        echo "Downloading from: $RUNNER_URL"
+        curl -o runner.tar.gz -L "$RUNNER_URL"
+        tar xzf runner.tar.gz
+        echo "GitHub Runner downloaded successfully"
+      
+      - echo "Generating registration token..."
+      - |
+        # Determine if organization or repository level
+        if [ -z "$GITHUB_REPO" ]; then
+          # Organization level
+          REGISTRATION_URL="${GITHUB_API_URL}/orgs/${GITHUB_OWNER}/actions/runners/registration-token"
+          echo "Registering as organization runner for: $GITHUB_OWNER"
+        else
+          # Repository level
+          REGISTRATION_URL="${GITHUB_API_URL}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runners/registration-token"
+          echo "Registering as repository runner for: $GITHUB_OWNER/$GITHUB_REPO"
+        fi
+        
+        # Get registration token from GitHub API
+        REGISTRATION_TOKEN=$(curl -X POST \
+          -H "Accept: application/vnd.github.v3+json" \
+          -H "Authorization: token $GITHUB_PAT" \
+          "$REGISTRATION_URL" | jq -r '.token')
+        
+        if [ -z "$REGISTRATION_TOKEN" ] || [ "$REGISTRATION_TOKEN" = "null" ]; then
+          echo "Error: Failed to get registration token"
+          exit 1
+        fi
+        
+        echo "Registration token obtained successfully"
+      
+      - echo "Configuring runner..."
+      - |
+        ./config.sh \
+          --url "https://github.com/${GITHUB_OWNER}${GITHUB_REPO:+/$GITHUB_REPO}" \
+          --token "$REGISTRATION_TOKEN" \
+          --name "$RUNNER_NAME" \
+          --labels "$RUNNER_LABELS" \
+          --work "_work" \
+          --replace \
+          --unattended
+        
+        if [ $? -ne 0 ]; then
+          echo "Error: Runner configuration failed"
+          exit 1
+        fi
+        
+        echo "Runner configured successfully"
+        echo "Runner name: $RUNNER_NAME"
+        echo "Runner labels: $RUNNER_LABELS"
+
+  post_build:
+    commands:
+      - echo "=== Post-build Phase ==="
+      - echo "Starting runner service..."
+      - |
+        # Start runner in foreground
+        # Runner will automatically exit after job completion
+        ./run.sh
+        
+        RUNNER_EXIT_CODE=$?
+        
+        if [ $RUNNER_EXIT_CODE -eq 0 ]; then
+          echo "Runner completed successfully"
+        else
+          echo "Runner exited with code: $RUNNER_EXIT_CODE"
+        fi
+        
+        # Cleanup: Unregister runner
+        echo "Cleaning up runner..."
+        if [ -f "./config.sh" ]; then
+          # Try to unregister (may fail if already unregistered)
+          ./config.sh remove --token "$REGISTRATION_TOKEN" --unattended || true
+        fi
+        
+        exit $RUNNER_EXIT_CODE
+
+artifacts:
+  files:
+    - '**/*'
+  name: github-runner-logs
+
+cache:
+  paths:
+    - '/root/.cache/**/*'
+
+
